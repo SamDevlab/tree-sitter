@@ -2983,6 +2983,25 @@ static TSQueryError ts_query__parse_pattern(
     }
   }
 
+  if (quantifier == TSQuantifierOneOrMore) {
+    // If the quantified subpattern can already match zero steps (a chain of
+    // forward alternatives reaches the end of the subpattern), repeating it
+    // one or more times is semantically identical to zero or more times.
+    // Leaving TSQuantifierOneOrMore here would point the skip chain into the
+    // backward repeat step, forming a zero-width cycle.
+    uint32_t step_index = starting_step_index;
+    while (step_index < self->steps.size) {
+      QueryStep *alt_step = array_get(&self->steps, step_index);
+      if (alt_step->alternative_index == NONE || alt_step->alternative_index <= step_index) {
+        break;
+      }
+      step_index = alt_step->alternative_index;
+    }
+    if (step_index >= self->steps.size) {
+      quantifier = TSQuantifierZeroOrMore;
+    }
+  }
+
   QueryStep repeat_step;
   QueryStep *step;
   switch (quantifier) {
@@ -3109,9 +3128,27 @@ TSQuery *ts_query_new(
       if (step->symbol == WILDCARD_SYMBOL && step->depth == 0 && !step->field) {
         QueryStep *second_step = array_get(&self->steps, start_step_index + 1);
         if (second_step->symbol != WILDCARD_SYMBOL && second_step->depth == 1 && !second_step->is_immediate) {
-          wildcard_root_alternative_index = step->alternative_index;
-          start_step_index += 1;
-          step = second_step;
+          // Only skip the root wildcard if every alternative branch of the first child
+          // remains inside the parent (depth >= 1). If the child is optional/zero-or-more
+          // and can skip out to depth 0 or DONE, the wildcard itself must be indexed.
+          bool child_can_skip_out = false;
+          uint32_t alt_idx = start_step_index + 1;
+          while (alt_idx < self->steps.size) {
+            QueryStep *alt = array_get(&self->steps, alt_idx);
+            if (alt->depth == 0 || alt->depth == PATTERN_DONE_MARKER) {
+              child_can_skip_out = true;
+              break;
+            }
+            if (alt->alternative_index == NONE || alt->alternative_index <= alt_idx) {
+              break;
+            }
+            alt_idx = alt->alternative_index;
+          }
+          if (!child_can_skip_out) {
+            wildcard_root_alternative_index = step->alternative_index;
+            start_step_index += 1;
+            step = second_step;
+          }
         }
       }
 
@@ -3141,7 +3178,7 @@ TSQuery *ts_query_new(
 
       // If there are alternatives or options at the root of the pattern,
       // then add multiple entries to the pattern map.
-      if (step->alternative_index != NONE) {
+      if (step->alternative_index != NONE && step->alternative_index > start_step_index) {
         start_step_index = step->alternative_index;
       } else if (wildcard_root_alternative_index != NONE) {
         start_step_index = wildcard_root_alternative_index;
