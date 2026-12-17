@@ -1,0 +1,73 @@
+name: CP390 Tree-sitter #6166 query nullable plus CI
+on:
+  push:
+    branches: [lab/cp390-query-nullable-plus-6166]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  checks-and-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TREE_SITTER: ${{ github.workspace }}/target/release/tree-sitter
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install UBSAN library
+        run: sudo apt-get update -y && sudo apt-get install -y libubsan1
+
+      - name: Set up stable Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - name: Set up pinned nightly Rust toolchain
+        run: rustup toolchain install nightly-2026-09-03 --profile minimal --component rustfmt,clippy
+
+      - name: Check formatting with nightly rustfmt
+        run: cargo +nightly-2026-09-03 fmt --all --check
+
+      - name: Lint Rust files with clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build project
+        run: cargo build --release
+
+      - name: Cache fixtures
+        uses: ./.github/actions/cache
+        id: cache
+
+      - name: Fetch fixtures
+        run: cargo xtask fetch-fixtures
+
+      - name: Generate fixtures
+        if: ${{ steps.cache.outputs.cache-hit != 'true' }}
+        run: cargo xtask generate-fixtures
+
+      - name: Run main tests
+        run: cargo test -- --test-threads 1
+
+      - name: Run main tests with undefined behaviour sanitizer (UBSAN)
+        run: cargo test -- --test-threads 1
+        env:
+          CFLAGS: -fsanitize=undefined
+          RUSTFLAGS: ${{ env.RUSTFLAGS }} -lubsan
+
+      - name: Run main tests with address sanitizer (ASAN)
+        run: cargo test -- --test-threads 1
+        env:
+          ASAN_OPTIONS: verify_asan_link_order=0
+          CFLAGS: -fsanitize=address
+          RUSTFLAGS: ${{ env.RUSTFLAGS }} -lasan

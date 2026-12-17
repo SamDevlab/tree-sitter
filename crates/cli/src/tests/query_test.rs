@@ -6920,3 +6920,97 @@ fn test_last_child_anchor_looks_past_hidden_node() {
         assert_query_matches(&language, &query, source, &[(0, vec![("last", "int y;")])]);
     });
 }
+
+#[test]
+fn test_query_nullable_one_or_more_quantifier() {
+    allocations::record(|| {
+        let rust = get_language("rust");
+        for pattern in [
+            r#"[","?]+"#,
+            r#"(","?)+"#,
+            "[(identifier)?]+",
+            "((identifier)? @a)+",
+            "((identifier)* (identifier)?)+",
+            r#"((identifier) (","?)+)"#,
+            r#"[(","?) (";"?)]+"#,
+            r#"((_ ","*)+)+"#,
+            r#"(_ ","*)+"#,
+        ] {
+            let query = Query::new(&rust, pattern)
+                .unwrap_or_else(|e| panic!("failed to compile {pattern}: {e:?}"));
+            drop(query);
+        }
+
+        let js = get_language("javascript");
+        let query = Query::new(
+            &js,
+            "(program ((comment)? @c)+ (function_declaration name: (identifier) @name))",
+        )
+        .unwrap();
+        let c_idx = query.capture_index_for_name("c").unwrap() as usize;
+        assert_eq!(
+            query.capture_quantifiers(0)[c_idx],
+            CaptureQuantifier::ZeroOrMore
+        );
+        assert_query_matches(
+            &js,
+            &query,
+            "function a() {}\n// hi\nfunction b() {}",
+            &[
+                (0, vec![("name", "a")]),
+                (0, vec![("c", "// hi"), ("name", "b")]),
+            ],
+        );
+
+        let pred_query = Query::new(
+            &js,
+            r#"(program ((comment)? @c (#match? @c "keep"))+ (function_declaration name: (identifier) @name))"#,
+        )
+        .unwrap();
+        let pred_c_idx = pred_query.capture_index_for_name("c").unwrap() as usize;
+        assert_eq!(
+            pred_query.capture_quantifiers(0)[pred_c_idx],
+            CaptureQuantifier::ZeroOrMore,
+        );
+        assert_query_matches(
+            &js,
+            &pred_query,
+            "// keep\nfunction f() {}",
+            &[(0, vec![("c", "// keep"), ("name", "f")])],
+        );
+
+        let alt_query = Query::new(
+            &js,
+            "(program [(comment)? @c (expression_statement (number) @n)?]+ (function_declaration name: (identifier) @name))",
+        )
+        .unwrap();
+        assert_query_matches(
+            &js,
+            &alt_query,
+            "function g() {}",
+            &[(0, vec![("name", "g")])],
+        );
+
+        let three_way_alt =
+            Query::new(&js, "(array [(identifier)? @a (number)? @b (string)? @s]+)").unwrap();
+        drop(three_way_alt);
+
+        let wildcard_opt = Query::new(&js, "(expression_statement (_ (comment)?) @item)").unwrap();
+        assert_query_matches(&js, &wildcard_opt, "a;", &[(0, vec![("item", "a")])]);
+
+        let wildcard_root = Query::new(&js, "(_ (comment)?) @item").unwrap();
+        let mut parser = Parser::new();
+        parser.set_language(&js).unwrap();
+        let tree = parser.parse("a", None).unwrap();
+        let mut cursor = QueryCursor::new();
+        let src = b"a";
+        let matches = cursor.matches(&wildcard_root, tree.root_node(), src.as_slice());
+        let collected = collect_matches(matches, &wildcard_root, "a");
+        assert!(
+            collected
+                .iter()
+                .any(|(_, caps)| caps.contains(&("item", "a")))
+        );
+        assert!(!cursor.did_exceed_match_limit());
+    });
+}
